@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>motor-salas-p2p — demonstração</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; background: #f5ede0; color: #2b2118; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p.sub { margin: 0 0 16px; color: #6b5b4a; font-size: 14px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 720px) { .grid { grid-template-columns: 1fr; } }
+  .panel { background: #fffdf8; border: 1px solid #d8c9a8; border-radius: 12px; padding: 14px; }
+  .panel h2 { margin: 0 0 8px; font-size: 17px; }
+  .row { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+  button { padding: 8px 12px; border-radius: 8px; border: 1px solid #b49b6b; background: #fff; cursor: pointer; font-size: 14px; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: #8a6d2b; color: #fff; border-color: #8a6d2b; }
+  button.danger { border-color: #a33; color: #a33; }
+  input { padding: 8px; border-radius: 8px; border: 1px solid #b49b6b; font-size: 15px; text-transform: uppercase; width: 110px; }
+  .kv { font-size: 14px; line-height: 1.7; }
+  .kv b { display: inline-block; min-width: 92px; }
+  .members { list-style: none; margin: 8px 0; padding: 0; font-size: 14px; }
+  .members li { padding: 4px 0; border-bottom: 1px dashed #e5d9bd; }
+  .bar { height: 10px; background: #e5d9bd; border-radius: 5px; overflow: hidden; margin: 2px 0 8px; }
+  .bar > div { height: 100%; background: #8a6d2b; }
+  .winner { background: #ffe9a8; border-radius: 8px; padding: 8px; font-weight: bold; margin: 8px 0; }
+  #log { background: #221c14; color: #e8dcc3; border-radius: 12px; padding: 12px 16px; font: 13px/1.6 monospace; max-height: 260px; overflow: auto; list-style: none; margin: 16px 0 0; }
+  #log li { white-space: pre-wrap; }
+  .hint { font-size: 13px; color: #6b5b4a; }
+</style>
+</head>
+<body>
+<h1>motor-salas-p2p — demonstração</h1>
+<p class="sub">Dois jogadores simulados na mesma página (Ana = anfitriã, Bia = convidada), cada um com seu
+próprio prefixo de armazenamento (<code>demo-a:</code> / <code>demo-b:</code>) e o PeerJS real na nuvem
+pública. O "jogo" é um mini-Wordle: cada palpite avança 1 casa; quem chega a 5 primeiro vence.
+A queda é simulada destruindo o peer sem avisar — igual a fechar o app ou cair a internet.</p>
+
+<div class="grid">
+  <div class="panel" id="panelA"><h2>🅰️ Ana — anfitriã</h2><div class="body"></div></div>
+  <div class="panel" id="panelB"><h2>🅱️ Bia — convidada</h2><div class="body"></div></div>
+</div>
+
+<ol id="log"></ol>
+<p class="hint">Roteiro sugerido: 1) Ana cria a sala · 2) Bia entra com o código · 3) Bia clica "Estou pronto" ·
+4) Ana inicia · 5) joguem com "Adivinhar" · 6) "Simular queda do anfitrião" e veja a Bia assumir a sala com a
+mesma palavra · 7) "Anfitrião volta" e veja a Ana voltar como convidada · 8) derrube a Bia no meio do jogo
+e veja o bot-proxy jogar por ela até ela voltar.</p>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="room-net.js"></script>
+<script>
+'use strict';
+/* ------------------------------------------------------------------ */
+/* Demonstração do motor-salas-p2p. O jogo aqui é só um exemplo: o    */
+/* estado compartilhado é {word, tema, progress:{id: n}, winner}. A    */
+/* biblioteca não sabe nada disso — só transporta e versiona.         */
+/* ------------------------------------------------------------------ */
+var WORDS = [
+  { w: 'GATO', tema: 'Animal' }, { w: 'CASA', tema: 'Casa' },
+  { w: 'MAR', tema: 'Mar' }, { w: 'SOL', tema: 'Natureza' },
+];
+var WIN_AT = 5;
+var lastCode = '';
+var bots = {}; // memberId -> interval do bot-proxy
+
+var logEl = document.getElementById('log');
+function log(who, msg) {
+  var li = document.createElement('li');
+  li.textContent = new Date().toLocaleTimeString('pt-BR') + ' [' + who + '] ' + msg;
+  logEl.prepend(li);
+  while (logEl.children.length > 80) logEl.removeChild(logEl.lastChild);
+}
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+
+var P = {}; // 'A' | 'B' -> { net, box, name }
+
+function makePlayer(side) {
+  var name = side === 'A' ? 'Ana' : 'Bia';
+  var box = { state: null };
+  var attempts = 0; // palpites locais deste jogador (só para mandar o progresso)
+  var net = RoomNet.create({
+    prefix: side === 'A' ? 'demo-a:' : 'demo-b:',
+    peerPrefix: 'motor-demo-',
+    getProfile: function () { return { name: name, icon: side }; },
+    getState: function () { return box.state; },
+    applyState: function (s) { box.state = s; attempts = (s && s.progress && s.progress[net.getMyId()]) || attempts; render(); },
+    onLobby: function (l) { log(name, 'lobby: ' + l.members.map(function (m) { return m.name + (m.ready ? '✓' : '…') + (m.connected === false ? ' (offline)' : ''); }).join(', ')); render(); },
+    onStart: function (s) { log(name, 'batalha começou — palavra sobre: ' + s.tema); render(); },
+    onState: function () { render(); },
+    onMemberJoined: function (m, info) { log(name, m.name + ' entrou' + (info && info.rejoined ? ' de volta (REJOIN)' : '')); stopBot(m.id, name); render(); },
+    onMemberLeft: function (m, info) {
+      log(name, m.name + ' ' + (info && info.dropped ? 'caiu' : 'saiu'));
+      if (info && info.dropped) maybeStartBot(m);
+      render();
+    },
+    onHostChanged: function (info) { log(name, info.isHost ? 'você agora é o ANFITRIÃO 👑' : 'novo anfitrião na sala'); render(); },
+    onReconnecting: function (info) { log(name, 'rede: ' + info.status); render(); },
+    onError: function (e) { log(name, 'ERRO: ' + e.message); render(); },
+    onEvent: function (e) {
+      if (e.type !== 'progress') { log(name, 'evento: ' + e.type); return; }
+      // Só o anfitrião incorpora progresso no estado e republica.
+      var me = P[side];
+      if (!me || !me.net.isHost()) return;
+      var st = me.box.state;
+      if (!st || st.winner) return;
+      st.progress[e.member.id] = e.data.attempts;
+      log(name, 'progresso de ' + e.member.name + ': ' + e.data.attempts + '/' + WIN_AT);
+      if (e.data.attempts >= WIN_AT) {
+        st.winner = e.member.id;
+        log(name, '🏆 ' + e.member.name + ' venceu a batalha!');
+        me.net.publishState('finished');
+      } else {
+        me.net.publishState();
+      }
+      render();
+    },
+  });
+  var player = { side: side, name: name, net: net, box: box,
+    get attempts() { return attempts; }, set attempts(v) { attempts = v; } };
+  P[side] = player;
+  return player;
+}
+
+/* Bot-proxy: quando um jogador cai no meio da batalha, o anfitrião põe
+ * um robô com o nome dele para continuar jogando (até 4/5) até ele voltar. */
+function maybeStartBot(member) {
+  // O bot roda no lado que é anfitrião AGORA e está vivo (depois de uma
+  // migração, o anfitrião antigo continua com role 'host' mas crashed=true).
+  var host = (P.A.net.isHost() && !P.A.net.crashed) ? P.A
+    : ((P.B.net.isHost() && !P.B.net.crashed) ? P.B : null);
+  if (!host || !host.box.state || host.box.state.winner || bots[member.id]) return;
+  log(host.name, '🤖 bot-proxy assumiu o lugar de ' + member.name + ' até ele voltar.');
+  bots[member.id] = setInterval(function () {
+    if (!host.net.isHost() || host.net.crashed || !host.box.state || host.box.state.winner) { stopBot(member.id, host.name); return; }
+    var st = host.box.state;
+    var cur = st.progress[member.id] || 0;
+    if (cur >= WIN_AT - 1) { stopBot(member.id, host.name); return; }
+    st.progress[member.id] = cur + 1;
+    log(host.name, '🤖 bot jogou por ' + member.name + ': ' + (cur + 1) + '/' + WIN_AT);
+    host.net.publishState();
+    render();
+  }, 2000);
+}
+function stopBot(id, who) {
+  if (!bots[id]) return;
+  clearInterval(bots[id]);
+  delete bots[id];
+  log(who || 'sala', '🤖 bot-proxy saiu — o jogador voltou.');
+}
+
+/* ------------------------- ações ------------------------- */
+async function createRoom() {
+  var code = await P.A.net.createRoom();
+  lastCode = code || '';
+  log('Ana', 'sala criada: ' + lastCode + ' — link: ' + P.A.net.getInviteLink());
+  render();
+}
+async function joinRoom() {
+  var code = document.getElementById('codeInput').value.trim();
+  if (!code) return;
+  try {
+    var r = await P.B.net.joinRoom(code);
+    lastCode = P.B.net.getCode();
+    log('Bia', r.spectator ? 'entrou como ESPECTADORA (' + r.reason + ')' : 'entrou na sala ' + lastCode);
+  } catch (e) { log('Bia', 'não entrou: ' + e.message); }
+  render();
+}
+function ready() { P.B.net.toggleReady(); log('Bia', 'cliquei em "Estou pronto".'); render(); }
+function startBattle() {
+  var pick = WORDS[Math.floor(Math.random() * WORDS.length)];
+  P.A.net.startMatch({ word: pick.w, tema: pick.tema, progress: {}, winner: null });
+  log('Ana', 'batalha iniciada — palavra: ' + pick.w + ' (' + pick.tema + ')');
+  render();
+}
+function guess(side) {
+  var p = P[side];
+  if (!p.net.getGameId()) return;
+  p.attempts = (p.box.state && p.box.state.progress && p.box.state.progress[p.net.getMyId()]) || p.attempts;
+  p.attempts += 1;
+  p.net.sendProgress({ attempts: p.attempts });
+  log(p.name, 'palpite #' + p.attempts);
+  render();
+}
+function crash(side) {
+  var p = P[side];
+  p.net.crash();
+  log(p.name, '💥 QUEDA SIMULADA — app morto sem avisar (sem HOST_LEFT).');
+  render();
+}
+async function back(side) {
+  var prefix = side === 'A' ? 'demo-a:' : 'demo-b:';
+  log(side === 'A' ? 'Ana' : 'Bia', 'voltando ao app…');
+  try { P[side].net.destroy(); } catch (e) { /* ignora */ }
+  var p = makePlayer(side);
+  if (side === 'A') {
+    var ok = await p.net.resumeSavedRoom();
+    log('Ana', ok ? 'retomou a sala salva' : 'não havia sala salva para retomar');
+  } else {
+    if (!lastCode) { log('Bia', 'sem código de sala para voltar'); return; }
+    try {
+      var r = await p.net.joinRoom(lastCode);
+      log('Bia', r.spectator ? 'voltou como espectadora' : 'voltou à sala (REJOIN)');
+    } catch (e) { log('Bia', 'não voltou: ' + e.message); }
+  }
+  render();
+}
+function leave(side) {
+  var p = P[side];
+  p.net.leaveRoom();
+  p.box.state = null;
+  p.attempts = 0;
+  log(p.name, 'saiu da sala (saída graciosa).');
+  render();
+}
+function copyLink(side) {
+  var p = P[side];
+  var link = p.net.getInviteLink();
+  if (!link) return;
+  if (navigator.clipboard) navigator.clipboard.writeText(link).then(function () { log(p.name, 'link copiado: ' + link); });
+  else log(p.name, 'link: ' + link);
+}
+
+/* ------------------------- tela ------------------------- */
+function memberName(net, id) {
+  var m = net.getMember(id);
+  return m ? m.name : id;
+}
+function renderPanel(side) {
+  var p = P[side];
+  var net = p.net;
+  var el = document.querySelector('#panel' + side + ' .body');
+  var lobby = net.getLobby();
+  var st = p.box.state;
+  var code = net.getCode();
+  var inGame = !!net.getGameId();
+  var members = lobby ? lobby.members : [];
+  var me = lobby ? lobby.members.find(function (m) { return m.id === net.getMyId(); }) : null;
+
+  var h = '<div class="kv">'
+    + '<div><b>Código:</b> ' + (code ? esc(code) : '—') + '</div>'
+    + '<div><b>Papel:</b> ' + (net.crashed ? 'caiu 💥 (simulado)' : net.isHost() ? 'Anfitrião 👑' : net.isSpectator() ? 'Espectadora' : 'Convidada') + '</div>'
+    + '<div><b>Fase:</b> ' + (inGame ? 'batalha' : 'lobby') + (net.getGameId() ? ' · gameId ' + esc(net.getGameId().slice(0, 6)) + ' · v' + net.getVersion() : '') + '</div>'
+    + '</div>';
+
+  h += '<ul class="members">' + members.map(function (m) {
+    var bot = bots[m.id] ? ' 🤖 bot' : '';
+    return '<li>' + esc(m.name) + (m.isHost ? ' 👑' : '') + (m.ready ? ' ✅ pronto' : ' … aguardando')
+      + (m.connected === false ? ' ⚡ offline' : '') + bot + '</li>';
+  }).join('') + '</ul>';
+
+  if (st && st.word) {
+    h += '<div class="kv"><div><b>Palavra:</b> ' + esc(st.word) + ' <span class="hint">(sobre: ' + esc(st.tema) + ')</span></div></div>';
+    members.forEach(function (m) {
+      var n = st.progress[m.id] || 0;
+      h += '<div>' + esc(m.name) + ' — ' + n + '/' + WIN_AT + '</div><div class="bar"><div style="width:' + (n / WIN_AT * 100) + '%"></div></div>';
+    });
+    if (st.winner) h += '<div class="winner">🏆 ' + esc(memberName(net, st.winner)) + ' venceu!</div>';
+  }
+
+  h += '<div class="row">';
+  if (side === 'A') {
+    h += '<button class="primary" data-act="create" ' + (code ? 'disabled' : '') + '>Criar sala</button>';
+    h += '<button class="primary" data-act="start" ' + (!net.isHost() || !net.canStart() ? 'disabled' : '') + '>Iniciar batalha</button>';
+    h += '<button data-act="copy" ' + (!code ? 'disabled' : '') + '>Copiar link</button>';
+    h += '<button class="danger" data-act="crash" ' + (!code ? 'disabled' : '') + '>Simular queda do anfitrião</button>';
+    h += '<button data-act="back">Anfitrião volta</button>';
+    h += '<button data-act="leave" ' + (!code ? 'disabled' : '') + '>Sair</button>';
+  } else {
+    h += '<input id="codeInput" maxlength="12" placeholder="CÓDIGO" value="' + esc(lastCode) + '">';
+    h += '<button class="primary" data-act="join" ' + (code ? 'disabled' : '') + '>Entrar na sala</button>';
+    h += '<button data-act="ready" ' + (!code || net.isSpectator() || inGame ? 'disabled' : '') + '>Estou pronto</button>';
+    h += '<button data-act="copy" ' + (!code ? 'disabled' : '') + '>Copiar link</button>';
+    h += '<button class="danger" data-act="crash" ' + (!code ? 'disabled' : '') + '>Simular queda do convidado</button>';
+    h += '<button data-act="back">Convidado volta</button>';
+    h += '<button data-act="leave" ' + (!code ? 'disabled' : '') + '>Sair</button>';
+  }
+  h += '<button data-act="guess" ' + (!inGame || (st && st.winner) ? 'disabled' : '') + '>Adivinhar (' + p.name + ')</button>';
+  h += '</div>';
+  el.innerHTML = h;
+}
+function render() { renderPanel('A'); renderPanel('B'); }
+
+document.addEventListener('click', function (ev) {
+  var b = ev.target.closest('button[data-act]');
+  if (!b) return;
+  var side = b.closest('.panel').id === 'panelA' ? 'A' : 'B';
+  var act = b.getAttribute('data-act');
+  if (act === 'create') createRoom();
+  else if (act === 'join') joinRoom();
+  else if (act === 'ready') ready();
+  else if (act === 'start') startBattle();
+  else if (act === 'guess') guess(side);
+  else if (act === 'crash') crash(side);
+  else if (act === 'back') back(side);
+  else if (act === 'leave') leave(side);
+  else if (act === 'copy') copyLink(side);
+});
+
+/* ?room=CODE preenche o campo da Bia, como no Battle Wordle. */
+makePlayer('A');
+makePlayer('B');
+lastCode = P.B.net.readRoomFromUrl() || '';
+if (lastCode) log('Bia', 'link de convite aberto: sala ' + lastCode);
+render();
+</script>
+</body>
+</html>
