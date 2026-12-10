@@ -5,7 +5,7 @@ código de 4 caracteres, identidade estável por aparelho, heartbeat, estado
 versionado e migração de anfitrião. Um arquivo só (`room-net.js`), sem build,
 sem dependências além do PeerJS (carregado por `<script>`).
 
-> **Status: 0.1.0 — primeira versão, em revisão.** O repositório
+> **Status: 0.1.1 — primeira versão, em revisão.** O repositório
 > [`ederdandan/motor-salas-p2p`](https://github.com/ederdandan/motor-salas-p2p)
 > já existe, vazio, aguardando o primeiro push após revisão e testes.
 > **Não está no npm** — e não vai por enquanto (ver [Distribuição](#distribuição)).
@@ -21,7 +21,7 @@ O anfitrião é a única autoridade sobre o estado.
 
 ```html
 <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
-<script src="https://cdn.jsdelivr.net/gh/ederdandan/motor-salas-p2p@v0.1.0/room-net.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/ederdandan/motor-salas-p2p@v0.1.1/room-net.js"></script>
 <script>
   let shared = { word: 'GATO', tema: 'Animal', progress: {} }; // estado do jogo
   const net = RoomNet.create({
@@ -79,7 +79,7 @@ Basta abrir o arquivo num navegador — ele usa o PeerJS real.
 | `RoomNet.create(options)` (ou `new RoomNet(options)`) | Cria uma instância. Opções: `prefix` (padrão `'bw:'`), `peerPrefix` (padrão `'roomnet-'`), `maxPlayers` (4), `codeAlphabet`, `iceServers`, `Peer` (classe PeerJS injetada — testes), `storage` (localStorage injetado — testes), `profile` / `getProfile()`, `getState()`, `applyState()`, `timing`, callbacks. |
 | `RoomNet.makeCode(alphabet?)` | Gera um código de 4 caracteres do alfabeto (sem `0/O/1/I/L`). |
 | `RoomNet.normalizeCode(texto)` | Normaliza código digitado ou colado: `'7K2P'`, `'btl-4821'` → `'4821'`, `'entra na sala 7K2P pra jogar!'` → `'7K2P'`. |
-| `RoomNet.VERSION` | `'0.1.0'`. |
+| `RoomNet.VERSION` | `'0.1.1'`. |
 
 ### Sala
 
@@ -195,13 +195,13 @@ npm run check  # node --check room-net.js
   graciosa e espectador. Tempos encurtados via `timing`.
 - `tests/fake-env.js`: storage falso em memória + `waitFor`/`sleep`.
 
-**Resultado atual: 41/41 passando** (rodado 4 vezes seguidas sem flakiness).
+**Resultado atual: 43/43 passando** (rodado 4 vezes seguidas sem flakiness).
 
 ## Distribuição
 
 - **GitHub + jsDelivr por tag, sem build:** um arquivo só. Depois da tag
-  `v0.1.0`, use:
-  `https://cdn.jsdelivr.net/gh/ederdandan/motor-salas-p2p@v0.1.0/room-net.js`
+  `v0.1.1`, use:
+  `https://cdn.jsdelivr.net/gh/ederdandan/motor-salas-p2p@v0.1.1/room-net.js`
 - **npm: NÃO, por enquanto.** Decisão do Eder (10/12/2026): o npm só entra
   depois que a biblioteca provar que funciona em pelo menos dois jogos reais
   em aparelhos de verdade. O `package.json` existe só para os scripts de

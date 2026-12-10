@@ -589,6 +589,10 @@ RoomNet.prototype._hostHeartbeat = function () {
 };
 RoomNet.prototype._hostHandle = function (conn, msg) {
   if (!msg || typeof msg.type !== 'string') return;
+  // Instância morrendo (leaveRoom/_reset já rodou, peer ainda registrado
+  // por até 400 ms): ignora tudo, senão um JOIN tardio derruba o jogo
+  // com lobby null.
+  if (!this.lobby || this.role !== 'host') return;
   var info = this.conns.get(conn);
   if (info) info.lastSeen = Date.now();
   var p = (msg.payload && typeof msg.payload === 'object') ? msg.payload : {};
@@ -626,6 +630,7 @@ RoomNet.prototype._hostHandle = function (conn, msg) {
 };
 RoomNet.prototype._findReturningMember = async function (p) {
   var L = this.lobby;
+  if (!L) return null;
   var now = Date.now();
   var self = this;
   var isFree = function (m) {
@@ -652,6 +657,7 @@ RoomNet.prototype._findReturningMember = async function (p) {
 };
 RoomNet.prototype._hostJoin = async function (conn, type, p) {
   var L = this.lobby;
+  if (!L) return;
   var member = null;
   if (type === 'REJOIN' && typeof p.token === 'string') {
     var others = L.members.filter(function (m) { return !m.isBot && m.id !== this.myId; }.bind(this));
@@ -750,7 +756,10 @@ RoomNet.prototype._becomeClientOf = function (lobby, epoch) {
   this.hostConn = null;
   this.leaving = false;
   this._emit('reconnecting', { status: 'become-client', code: lobby.code });
-  this.joinRoom(lobby.code, epoch);
+  // O join é fire-and-forget: se falhar, _fail já emite 'error' para o
+  // jogo; o catch aqui só evita rejeição sem handler (que derrubaria
+  // um teste Node e poluiria o console no navegador).
+  this.joinRoom(lobby.code, epoch).catch(function () {});
 };
 RoomNet.prototype._promoteToHost = function () {
   var lobby = clone(this.lobby);
@@ -763,8 +772,14 @@ RoomNet.prototype._promoteToHost = function () {
   });
   var inGame = lobby.phase === 'game' && env && env.phase !== 'finished';
   this._sdel(this.prefix + 'session:' + lobby.code);
-  this._emit('host-changed', { isHost: true, reason: this.hostGone ? 'host-left' : 'host-lost', successorId: this.myId });
-  this._hostRoom({ lobby: lobby, envelope: inGame ? env : null }, { takeover: true });
+  var reason = this.hostGone ? 'host-left' : 'host-lost';
+  /* 'host-changed' só depois que _hostRoom instalar o novo papel e o
+     novo lobby: antes disso isHost() ainda é false e getLobby() devolve
+     o lobby velho de cliente, e o jogo espelharia flags erradas (ex.:
+     o anfitrião caído continuaria 'conectado' no estado da partida). */
+  this._hostRoom({ lobby: lobby, envelope: inGame ? env : null }, { takeover: true }).then(function (code) {
+    if (code && self.role === 'host') self._emit('host-changed', { isHost: true, reason: reason, successorId: self.myId });
+  }).catch(function () { /* _hostRoom já trata o erro por dentro (_fail/'error') */ });
 };
 
 /* ---------- convidado ---------- */
@@ -844,23 +859,18 @@ RoomNet.prototype._clientConnect = function () {
     });
     conn.on('data', function (m) { self._clientHandle(m); });
     conn.on('close', function () { if (self.hostConn === conn) self._clientLost(); });
-    conn.on('error', function () { if (self.hostConn === conn) self._clientLost(); });
+    conn.on('error', function (err) { if (self.hostConn === conn) self._clientLost(err && err.type); });
   });
   peer.on('error', function (err) {
     if (self.peer !== peer) return;
-    if (!self.everConnected && err.type === 'peer-unavailable' && self.epoch < MAX_JOIN_EPOCH) {
-      self.epoch++;
-      self._clientConnect();
-      return;
-    }
-    if (!self.everConnected && (err.type === 'peer-unavailable' || err.type === 'browser-incompatible')) {
-      self._fail(err);
-      return;
-    }
-    self._clientLost();
+    if (!self.everConnected && err.type === 'browser-incompatible') { self._fail(err); return; }
+    // O resto (inclusive 'peer-unavailable') passa por _clientLost, que
+    // conta a tentativa e decide o próximo epoch — um só caminho, para
+    // o erro do peer e o da conexão não somarem dois avanços de epoch.
+    self._clientLost(err && err.type);
   });
 };
-RoomNet.prototype._clientLost = function () {
+RoomNet.prototype._clientLost = function (errType) {
   if (this.closing || this.role !== 'client' || this.reconnTimer) return;
   this.connected = false;
   this.hostConn = null;
@@ -869,6 +879,10 @@ RoomNet.prototype._clientLost = function () {
   if (this.hostGone && this.successorId === this.myId && !this.spectator) return;
   this.retry++;
   if (!this.everConnected && this.retry > 3) { this._fail({ type: 'peer-unavailable' }); return; }
+  // Nunca conectou e a sala não está neste epoch (o anfitrião migrou e
+  // o peer agora é -h1, -h2...): tenta o próximo epoch. Só para
+  // 'peer-unavailable' — erro de rede ou timeout tenta o mesmo epoch.
+  if (!this.everConnected && errType === 'peer-unavailable' && this.epoch < MAX_JOIN_EPOCH) this.epoch++;
   var self = this;
   this.reconnTimer = setTimeout(function () { self._clientConnect(); }, Math.min(1000 * this.retry, 5000));
 };
@@ -1124,6 +1138,6 @@ return {
   RoomNet: RoomNet,
   makeCode: makeCode,
   normalizeCode: normalizeCode,
-  VERSION: '0.1.0',
+  VERSION: '0.1.1',
 };
 });

@@ -203,6 +203,34 @@ describe('queda do anfitrião e migração', () => {
     }, 5000, 'anfitrião antigo conectado como convidado no lobby do novo anfitrião');
   });
 
+  it('anfitrião antigo volta com joinRoom na mesma instância (não só resumeSavedRoom)', async () => {
+    const host = makePlayer('Ana');
+    const guest = makePlayer('Bia');
+    const code = await roomWithGuest(host, guest);
+    await startBattle(host, guest);
+    const hostId = host.net.getMyId();
+    const gameId = host.net.getGameId();
+
+    host.net.crash();
+    await waitFor(() => guest.net.isHost(), 8000, 'migração');
+    assert.equal(guest.net.epoch, 1, 'sala migrou para o epoch 1');
+
+    // A Ana volta pelo fluxo normal de entrar numa sala, na MESMA
+    // instância que era anfitriã (o join começa no epoch 0, que não
+    // existe mais, e precisa subir para o epoch 1 sozinho).
+    const joined = await host.net.joinRoom(code);
+    assert.equal(joined.spectator, false, 'volta como jogadora, não espectadora');
+    assert.equal(host.net.getMyId(), hostId, 'volta com o mesmo id de membro');
+    assert.equal(host.net.isHost(), false, 'não volta como anfitriã');
+    // O STATE chega logo depois do WELCOME: espera ele antes de conferir.
+    await waitFor(() => host.net.getGameId() === gameId, 5000, 'volta na mesma partida');
+    await waitFor(() => host.state.word === 'GATO', 5000, 'recebe o estado atual');
+    await waitFor(() => {
+      const m = guest.net.getMember(hostId);
+      return m && m.connected === true;
+    }, 5000, 'nova anfitriã vê a Ana conectada de novo');
+  });
+
   it('saída graciosa (HOST_LEFT) passa a sala na hora', async () => {
     const host = makePlayer('Ana');
     const guest = makePlayer('Bia');
@@ -216,6 +244,45 @@ describe('queda do anfitrião e migração', () => {
     assert.equal(host.net.getCode(), null, 'quem saiu não está mais na sala');
     const old = guest.net.getMember(hostId);
     assert.ok(!old || old.connected === false, 'anfitrião antigo sai do lobby');
+  });
+
+  it('dois sucessores promovem juntos: um vira anfitrião, o outro vira cliente dele', async () => {
+    const host = makePlayer('Ana');
+    const first = makePlayer('Bia');
+    const second = makePlayer('Caio');
+    const code = await host.net.createRoom();
+    await first.net.joinRoom(code);
+    await second.net.joinRoom(code);
+    await waitFor(() => host.net.getMembers().length === 3, 5000, '3 na sala');
+    await waitFor(() => first.net.getLobby() !== null, 5000, 'lobby chegou ao primeiro');
+    await waitFor(() => second.net.getLobby() !== null, 5000, 'lobby chegou ao segundo');
+    second.net.toggleReady();
+    await startBattle(host, first);
+    const gameId = host.net.getGameId();
+
+    // Os dois sucessores percebem a queda juntos e tentam promover no
+    // mesmo instante: só um consegue abrir o peer do epoch 1; o outro
+    // recebe 'unavailable-id' e vira cliente do vencedor (_becomeClientOf).
+    // Regressão: destruir o peer rejeitado não pode desregistrar o peer
+    // do vencedor (fake-peer), e o join do perdedor não pode ficar com
+    // rejeição sem handler (room-net).
+    host.net.crash();
+    await waitFor(() => first.net.isHost() || second.net.isHost(), 8000, 'um sucessor assume');
+    const winner = first.net.isHost() ? first : second;
+    const loser = first.net.isHost() ? second : first;
+    assert.equal(winner.net.epoch, 1, 'vencedor no epoch 1');
+    assert.equal(winner.net.getGameId(), gameId, 'vencedor na mesma partida');
+    assert.equal(winner.state.word, 'GATO', 'vencedor com a mesma palavra');
+    // O perdedor volta como cliente do vencedor, na mesma partida.
+    await waitFor(() => loser.net.isHost() === false && loser.net.getGameId() === gameId, 8000, 'perdedor vira cliente do vencedor');
+    assert.equal(loser.state.word, 'GATO', 'perdedor recebe o estado atual');
+    await waitFor(() => {
+      const m = winner.net.getMember(loser.net.getMyId());
+      return m && m.connected === true && m.isHost === false;
+    }, 5000, 'vencedor vê o perdedor conectado como convidado');
+    // Nenhum erro sem handler no caminho (uma rejeição sem handler
+    // derrubaria o processo Node antes de chegar aqui).
+    assert.equal(loser.events.error.length, 0, 'perdedor sem erro');
   });
 });
 

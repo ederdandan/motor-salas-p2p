@@ -119,7 +119,11 @@ class FakePeer {
   destroy() {
     if (this.destroyed) return;
     this.destroyed = true;
-    if (this.id) FakePeer.registry.delete(this.id);
+    // Só remove o registro se ESTE peer for o dono dele. Um peer criado
+    // com id já em uso ('unavailable-id') nunca foi dono do id: destruir
+    // ele não pode desregistrar o peer legítimo (igual ao PeerJS real,
+    // onde cada socket só afeta o próprio registro no servidor).
+    if (this.id && FakePeer.registry.get(this.id) === this) FakePeer.registry.delete(this.id);
     for (const c of Array.from(this._conns)) c.close();
     this._conns.clear();
   }
