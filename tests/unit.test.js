@@ -269,7 +269,7 @@ describe('epoch e peerId', () => {
 });
 
 describe('metadados', () => {
-  it('VERSION é 0.1.1', () => {
-    assert.equal(VERSION, '0.1.1');
+  it('VERSION é 0.1.2', () => {
+    assert.equal(VERSION, '0.1.2');
   });
 });

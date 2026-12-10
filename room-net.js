@@ -548,8 +548,13 @@ RoomNet.prototype._hostRoom = async function (restore, opts) {
       this._sendAll({ type: 'STATE', payload: { state: this._envelope() } });
     } else {
       this.lobby.phase = 'lobby';
-      this._emit('lobby', this.getLobby());
     }
+    /* Emite 'lobby' também ao restaurar no meio da partida: sem ele o
+       jogo do novo anfitrião nunca espelha os flags do lobby novo (o
+       antigo continuaria 'conectado' no estado da partida e nenhum
+       bot-proxy seria criado para ele). Antes só o ramo 'lobby'
+       emitia; a migração no meio do jogo ficava sem o evento. */
+    this._emit('lobby', this.getLobby());
   } else {
     var token = makeRandomId();
     var prof = this.getProfile() || {};
@@ -1138,6 +1143,6 @@ return {
   RoomNet: RoomNet,
   makeCode: makeCode,
   normalizeCode: normalizeCode,
-  VERSION: '0.1.1',
+  VERSION: '0.1.2',
 };
 });

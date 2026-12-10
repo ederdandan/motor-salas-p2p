@@ -284,6 +284,35 @@ describe('queda do anfitrião e migração', () => {
     // derrubaria o processo Node antes de chegar aqui).
     assert.equal(loser.events.error.length, 0, 'perdedor sem erro');
   });
+
+  it('migração no meio da batalha: novo anfitrião recebe lobby com o antigo offline', async () => {
+    const host = makePlayer('Ana');
+    const guest = makePlayer('Bia');
+    const code = await host.net.createRoom();
+    await guest.net.joinRoom(code);
+    await waitFor(() => host.net.getMembers().length === 2, 5000, '2 na sala');
+    await waitFor(() => guest.net.getLobby() !== null, 5000, 'lobby chegou ao convidado');
+    await startBattle(host, guest);
+    const gameId = host.net.getGameId();
+    const hostId = host.net.getMyId();
+    // Limpa os eventos de lobby anteriores: o que importa é o evento
+    // emitido pela migração (_hostRoom ao restaurar no meio do jogo).
+    guest.events.lobby.length = 0;
+    host.net.crash();
+    await waitFor(() => guest.net.isHost(), 8000, 'convidado assume');
+    assert.equal(guest.net.getGameId(), gameId, 'mesma partida após migração');
+    assert.equal(guest.state.word, 'GATO', 'mesma palavra após migração');
+    // Regressão: _hostRoom só emitia 'lobby' ao restaurar fora da
+    // partida; no meio da batalha o jogo do novo anfitrião nunca
+    // espelhava os flags — o antigo continuava 'conectado' no estado
+    // da partida e nenhum bot-proxy era criado para ele.
+    await waitFor(() => guest.events.lobby.some((l) => {
+      const m = l.members.find((x) => x.id === hostId);
+      return m && m.connected === false;
+    }), 8000, 'novo anfitrião recebe lobby com o antigo offline');
+    const m = guest.net.getMember(hostId);
+    assert.ok(m && m.connected === false, 'lobby do novo anfitrião marca o antigo offline');
+  });
 });
 
 describe('convidado que cai e volta (REJOIN)', () => {
