@@ -182,6 +182,8 @@ function RoomNet(options) {
   this._peerLoading = false;
   this._peerWaiters = [];
   this._onVisibility = null;
+  this._successorWatch = null;
+  this._watchUntil = 0;
   this._installVisibility();
 }
 
@@ -373,6 +375,7 @@ RoomNet.prototype._reset = function () {
   this.reconnTimer = null;
   this._joinResolve = null;
   this._joinReject = null;
+  this._stopSuccessorWatch();
 };
 RoomNet.prototype._shutdown = function (delay) {
   delay = delay == null ? 400 : delay;
@@ -446,6 +449,10 @@ RoomNet.prototype._probePeer = function (id, ms) {
       peer.on('open', function () {
         var c = peer.connect(id, { reliable: true });
         c.on('open', function () { done(true); });
+        // Sem isto, sondar um peer inexistente esperava o timeout
+        // inteiro (6 s): nesse meio-tempo a sala migrava e o anfitrião
+        // antigo retomava como segundo anfitrião (split-brain).
+        c.on('error', function () { done(false); });
       });
       peer.on('error', function () { done(false); });
     });
@@ -461,8 +468,21 @@ RoomNet.prototype._lobbyChanged = function () {
 };
 RoomNet.prototype.canStart = function () {
   if (this.role !== 'host' || !this.lobby) return false;
-  var seated = this.lobby.members.filter(function (m) { return !m.isBot; });
-  return seated.length >= 2 && seated.every(function (m) { return m.ready && m.connected !== false; });
+  // Quem caiu (offline) não trava a revanche dos que ficaram: contam
+  // só os humanos online, e precisa de ao menos 2 deles prontos.
+  var online = this.lobby.members.filter(function (m) { return !m.isBot && m.connected !== false; });
+  return online.length >= 2 && online.every(function (m) { return m.ready; });
+};
+/* Informação da sala definida pelo jogo (ex.: nível da partida),
+   publicada no lobby para todos — inclusive quem entra depois. */
+RoomNet.prototype.setLobbyInfo = function (info) {
+  if (this.role !== 'host' || !this.lobby) return false;
+  this.lobby.info = Object.assign({}, this.lobby.info || {}, info || {});
+  this._lobbyChanged();
+  return true;
+};
+RoomNet.prototype.getLobbyInfo = function () {
+  return this.lobby && this.lobby.info ? Object.assign({}, this.lobby.info) : null;
 };
 RoomNet.prototype.toggleReady = function () {
   if (this.role !== 'client' || this.spectator) return false;
@@ -493,8 +513,16 @@ RoomNet.prototype._hostRoom = async function (restore, opts) {
   this._emit('reconnecting', { status: takeover ? 'takeover' : restore ? 'reopen' : 'create', code: code });
 
   if (restore && !takeover) {
-    var taken = await this._probePeer(this.peerIdFor(code, epoch + 1));
-    if (taken) { this._becomeClientOf(restore.lobby, epoch + 1); return code; }
+    // A sala pode ter migrado uma ou mais vezes enquanto este aparelho
+    // estava fora: sonda os próximos epochs em paralelo e, se algum
+    // responder, volta como jogador comum do novo anfitrião — nunca
+    // como segundo anfitrião da mesma sala.
+    var probes = await Promise.all([1, 2, 3].map(function (d) {
+      return self._probePeer(self.peerIdFor(code, epoch + d), 3000)
+        .then(function (ok) { return ok ? epoch + d : 0; });
+    }));
+    var takenEpoch = Math.max.apply(null, probes);
+    if (takenEpoch) { this._becomeClientOf(restore.lobby, takenEpoch); return code; }
   }
   if (this.closing) return null;
 
@@ -577,7 +605,40 @@ RoomNet.prototype._hostRoom = async function (restore, opts) {
   var self2 = this;
   this.hb = setInterval(function () { self2._hostHeartbeat(); }, this.timing.hb);
   this._saveHost();
+  if (restore && !takeover) this._watchForSuccessor();
   return code;
+};
+/* Corrida da volta do anfitrião antigo: ele sonda, não acha sucessor,
+   retoma a sala — e o convidado promove segundos depois (o prazo de
+   migração dele vence no meio). Sem vigia, os dois ficam anfitriões da
+   mesma sala sem se falar. A vigia sonda o epoch seguinte por um
+   tempo após a retomada e, se o sucessor aparecer, cede e reentra
+   como jogador comum. */
+RoomNet.prototype._watchForSuccessor = function () {
+  var self = this;
+  this._stopSuccessorWatch();
+  this._watchUntil = Date.now() + Math.max(30000, this.timing.migrate * 3);
+  var step = Math.min(4000, Math.max(300, this.timing.migrate));
+  var tick = function () {
+    self._successorWatch = null;
+    if (self.role !== 'host' || !self.lobby || self.closing) return;
+    if (Date.now() > self._watchUntil) return;
+    var epoch = self.epoch || 0;
+    var lobby = self.lobby;
+    self._probePeer(self.peerIdFor(self.code, epoch + 1), 3000).then(function (ok) {
+      if (ok && self.role === 'host' && self.lobby === lobby && (self.epoch || 0) === epoch) {
+        self._becomeClientOf(lobby, epoch + 1);
+        return;
+      }
+      if (self.role === 'host' && !self.closing && Date.now() <= self._watchUntil)
+        self._successorWatch = setTimeout(tick, step);
+    });
+  };
+  this._successorWatch = setTimeout(tick, step);
+};
+RoomNet.prototype._stopSuccessorWatch = function () {
+  if (this._successorWatch) clearTimeout(this._successorWatch);
+  this._successorWatch = null;
 };
 RoomNet.prototype._hostAccept = function (conn) {
   var self = this;
@@ -628,8 +689,11 @@ RoomNet.prototype._hostHandle = function (conn, msg) {
       if (member) this._handleProgress(member, p);
       break;
     case 'CUSTOM':
-      this._emit('event', Object.assign({ type: p.type || 'custom' }, p.payload || {}, { from: member ? member.id : null, fromName: member ? member.name : '?' }));
-      this._sendAll({ type: 'CUSTOM', payload: p }, conn);
+      // Espectador não tem memberId: o recado dele não entra (antes
+      // chegava como '?' para todo mundo).
+      if (!member) break;
+      this._emit('event', Object.assign({ type: p.type || 'custom' }, p.payload || {}, { from: member.id, fromName: member.name }));
+      this._sendAll({ type: 'CUSTOM', payload: Object.assign({}, p, { from: member.id, fromName: member.name }) }, conn);
       break;
   }
 };
@@ -711,9 +775,21 @@ RoomNet.prototype._hostJoin = async function (conn, type, p) {
   this._emit('member-joined', Object.assign({}, member, { token: undefined }), { rejoined: rejoined });
   if (this.gameId) this._sendTo(conn, { type: 'STATE', payload: { state: this._envelope() } });
 };
+/* Hotfix revanche: a versão volta a 0 a cada partida (startMatch/endMatch),
+ * então o carimbo anti-progresso-velho precisa ser POR PARTIDA. Sem isto,
+ * lastVersion alto da partida anterior descartava todo o progresso da
+ * revanche (o convidado recebia o sticker, mas a partida nunca finalizava). */
+RoomNet.prototype._resetProgressVersions = function () {
+  if (!this.lobby) return;
+  this.lobby.members.forEach(function (m) { m.lastVersion = null; m.lastVersionGameId = null; });
+};
 RoomNet.prototype._handleProgress = function (member, p) {
   if (!this.gameId) return;
   if (p.gameId && p.gameId !== this.gameId) return;
+  if (p.gameId && member.lastVersionGameId !== p.gameId) {
+    member.lastVersion = null; // partida nova: o carimbo antigo não vale mais
+    member.lastVersionGameId = p.gameId;
+  }
   if (member.lastVersion != null && p.version != null && p.version < member.lastVersion) return; // progresso velho
   if (p.version != null) member.lastVersion = p.version;
   this._emit('event', { type: 'progress', member: Object.assign({}, member, { token: undefined }), data: p, version: p.version });
@@ -729,7 +805,9 @@ RoomNet.prototype._hostDrop = function (conn, leaving) {
   if (!member) return;
   var self = this;
   if (Array.from(this.conns.values()).some(function (i) { return i.memberId === member.id; })) return;
-  if (L.phase === 'lobby') {
+  if (L.phase === 'lobby' || leaving) {
+    // Saída explícita remove o membro mesmo no meio da partida (quem
+    // só caiu, sem sair, mantém o lugar para poder voltar).
     L.members = L.members.filter(function (m) { return m !== member; });
     this._lobbyChanged();
     this._emit('member-left', Object.assign({}, member, { token: undefined }), { reason: leaving ? 'left' : 'dropped', dropped: !leaving });
@@ -750,6 +828,7 @@ RoomNet.prototype._hostLeaveGraceful = function () {
   this._clearHostSave();
 };
 RoomNet.prototype._becomeClientOf = function (lobby, epoch) {
+  this._stopSuccessorWatch();
   var me = lobby.members.find(function (m) { return m.id === this.myId; }.bind(this)) ||
     lobby.members.find(function (m) { return m.isHost; });
   this._clearHostSave();
@@ -761,6 +840,7 @@ RoomNet.prototype._becomeClientOf = function (lobby, epoch) {
   this.hostConn = null;
   this.leaving = false;
   this._emit('reconnecting', { status: 'become-client', code: lobby.code });
+  this._emit('host-changed', { isHost: false, reason: 'successor', successorId: null });
   // O join é fire-and-forget: se falhar, _fail já emite 'error' para o
   // jogo; o catch aqui só evita rejeição sem handler (que derrubaria
   // um teste Node e poluiria o console no navegador).
@@ -979,6 +1059,7 @@ RoomNet.prototype._applyEnvelope = function (env, opts) {
     this.phase = 'lobby';
     this.gameId = null;
     this.version = 0;
+    this._resetProgressVersions();
     this._emit('lobby', this.getLobby());
     return;
   }
@@ -993,6 +1074,7 @@ RoomNet.prototype._applyEnvelope = function (env, opts) {
   // Partida nova (ou retomada com outro gameId)
   this.gameId = env.gameId;
   this.version = env.version || 0;
+  this._resetProgressVersions();
   this.phase = env.phase;
   this.applyState(clone(env.state), { gameId: env.gameId, version: env.version, phase: env.phase });
   this._emit('start', clone(env.state), { gameId: env.gameId, version: env.version, phase: env.phase });
@@ -1003,6 +1085,7 @@ RoomNet.prototype.startMatch = function (initialState) {
   if (this.role !== 'host' || !this.lobby) return null;
   this.gameId = makeRandomId(6);
   this.version = 0;
+  this._resetProgressVersions();
   this.phase = 'game';
   this.lobby.phase = 'game';
   var meta = { gameId: this.gameId, version: 0, phase: 'game' };
@@ -1030,12 +1113,14 @@ RoomNet.prototype.endMatch = function () {
   this.gameId = null;
   this.version = 0;
   this.lobby.phase = 'lobby';
-  this.lobby.members.forEach(function (m) { m.ready = m.isHost || m.isBot; });
+  // Quem caiu e não voltou até o fim sai do lobby da revanche.
+  this.lobby.members = this.lobby.members.filter(function (m) { return m.isBot || m.isHost || m.connected !== false; });
+  this.lobby.members.forEach(function (m) { m.ready = m.isHost || m.isBot; m.lastVersion = null; m.lastVersionGameId = null; });
   this._lobbyChanged();
   return true;
 };
 RoomNet.prototype.sendProgress = function (data) {
-  if (!this.gameId) return false;
+  if (!this.gameId || this.spectator) return false;
   var payload = Object.assign({}, data || {}, { gameId: this.gameId, version: this.version });
   if (this.role === 'host') {
     var me = this.getMember(this.myId);
@@ -1078,6 +1163,7 @@ RoomNet.prototype.leaveRoom = function () {
   this._clearRoomUrl();
 };
 RoomNet.prototype.crash = function () {
+  this._stopSuccessorWatch();
   // Simula o app sendo morto (sem HOST_LEFT, sem ROOM_CLOSED): o outro
   // lado só percebe pelo heartbeat. Útil para testes e para a demo.
   clearInterval(this.hb);
@@ -1143,6 +1229,6 @@ return {
   RoomNet: RoomNet,
   makeCode: makeCode,
   normalizeCode: normalizeCode,
-  VERSION: '0.1.2',
+  VERSION: '0.1.3',
 };
 });

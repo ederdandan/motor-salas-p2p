@@ -165,8 +165,13 @@ describe('regras de lobby', () => {
     assert.equal(lobbyWith([human('host', true), human('a', true)]).canStart(), true);
   });
 
-  it('jogador desconectado impede o início', () => {
+  it('jogador desconectado não trava quem ficou (mas precisa de 2 online)', () => {
+    // Só o anfitrião online: não começa sozinho.
     assert.equal(lobbyWith([human('host', true), human('a', true, false)]).canStart(), false);
+    // Dois online prontos + um caído sem pronto: revanche anda.
+    assert.equal(lobbyWith([human('host', true), human('a', true), human('b', false, false)]).canStart(), true);
+    // Online sem pronto continua travando.
+    assert.equal(lobbyWith([human('host', true), human('a', false), human('b', true, false)]).canStart(), false);
   });
 
   it('bot não conta como jogador sentado', () => {
@@ -269,7 +274,7 @@ describe('epoch e peerId', () => {
 });
 
 describe('metadados', () => {
-  it('VERSION é 0.1.2', () => {
-    assert.equal(VERSION, '0.1.2');
+  it('VERSION é 0.1.3', () => {
+    assert.equal(VERSION, '0.1.3');
   });
 });

@@ -153,6 +153,39 @@ describe('progresso e STATE', () => {
   });
 });
 
+describe('revanche na mesma sala', () => {
+  it('progresso da 2ª partida não é descartado pelo carimbo da 1ª', async () => {
+    const host = makePlayer('Ana');
+    const guest = makePlayer('Bia');
+    await roomWithGuest(host, guest);
+    await startBattle(host, guest);
+    // Sobe a versão da 1ª partida e carimba lastVersion alto nos dois lados.
+    for (let i = 0; i < 5; i++) host.net.publishState();
+    await waitFor(() => guest.net.getVersion() === 5, 5000, 'versão 5 no convidado');
+    guest.net.sendProgress({ attempts: 3, progress: 40 });
+    await waitFor(() => host.events.event.some((e) => e.type === 'progress' && e.data.attempts === 3), 5000, 'progresso do convidado na 1ª');
+    host.net.sendProgress({ attempts: 3, progress: 40 });
+    await waitFor(() => host.events.event.some((e) => e.type === 'progress' && e.member.id === host.net.getMyId()), 5000, 'progresso do anfitrião na 1ª');
+    host.net.finishMatch();
+    await waitFor(() => guest.events.state.some((e) => e.m.phase === 'finished'), 5000, 'finished chega ao convidado');
+    host.net.endMatch();
+    await waitFor(() => guest.net.getLobby() && guest.net.getLobby().phase === 'lobby', 5000, 'convidado volta ao lobby');
+    guest.net.toggleReady();
+    await waitFor(() => host.net.canStart(), 5000, 'pronto da revanche');
+    const meta2 = host.net.startMatch({ word: 'PATO', tema: 'Animal', progress: {} });
+    await waitFor(() => guest.events.start.length === 2, 5000, 'revanche chega ao convidado');
+    assert.equal(guest.net.getGameId(), meta2.gameId);
+    // Versão recomeçou do 0: sem o reset por partida, estes dois progressos
+    // (versão baixa) seriam descartados como "velhos" no anfitrião.
+    guest.net.sendProgress({ attempts: 7, progress: 10 });
+    const evG = await waitFor(() => host.events.event.find((e) => e.type === 'progress' && e.data.attempts === 7), 5000, 'progresso do convidado na revanche');
+    assert.equal(evG.data.gameId, meta2.gameId);
+    host.net.sendProgress({ attempts: 8, progress: 10 });
+    const evH = await waitFor(() => host.events.event.find((e) => e.type === 'progress' && e.data.attempts === 8), 5000, 'progresso do anfitrião na revanche');
+    assert.equal(evH.data.gameId, meta2.gameId);
+  });
+});
+
 describe('queda do anfitrião e migração', () => {
   it('convidado assume como novo anfitrião com a mesma palavra', async () => {
     const host = makePlayer('Ana');
@@ -375,5 +408,98 @@ describe('espectador', () => {
     assert.equal(joined.reason, 'IN_PROGRESS');
     await waitFor(() => late.state.word === 'GATO', 5000, 'espectador recebe o estado da partida');
     assert.equal(late.net.getGameId(), host.net.getGameId());
+  });
+});
+
+describe('split-brain: anfitrião antigo volta durante a migração', () => {
+  it('retoma antes da promoção e cede quando o sucessor aparece', async () => {
+    const host = makePlayer('Ana');
+    const guest = makePlayer('Bia');
+    await roomWithGuest(host, guest);
+    await startBattle(host, guest);
+    const hostId = host.net.getMyId();
+    const hostStorage = host.storage;
+    const gameId = host.net.getGameId();
+
+    host.net.crash();
+    // Ana volta rápido, ANTES de a Bia promover: sonda não acha
+    // sucessor e ela retoma a sala como anfitriã (epoch 0)...
+    const hostBack = makePlayer('Ana', { storage: hostStorage });
+    await hostBack.net.resumeSavedRoom();
+    // ...mas a Bia pode promover no meio do caminho. No fim tem que
+    // sobrar UM anfitrião só, com os dois na mesma partida.
+    await waitFor(() => {
+      const hosts = [hostBack, guest].filter((x) => x.net.isHost()).length;
+      const ana = guest.net.getMember(hostId);
+      const bia = hostBack.net.getMember(guest.net.getMyId());
+      return hosts === 1 &&
+        hostBack.net.getGameId() === gameId && guest.net.getGameId() === gameId &&
+        ((ana && ana.connected) || (bia && bia.connected));
+    }, 10000, 'um só anfitrião, os dois conectados na mesma partida');
+    assert.equal(hostBack.state.word, 'GATO');
+    assert.equal(guest.state.word, 'GATO');
+  });
+});
+
+describe('lobby info e recado de espectador', () => {
+  it('setLobbyInfo do anfitrião chega ao convidado e a quem entra depois', async () => {
+    const host = makePlayer('Ana');
+    const guest = makePlayer('Bia');
+    const code = await roomWithGuest(host, guest);
+    assert.equal(host.net.setLobbyInfo({ diff: 'dificil' }), true);
+    await waitFor(() => guest.net.getLobbyInfo() && guest.net.getLobbyInfo().diff === 'dificil',
+      5000, 'convidado vê o nível da sala');
+    const late = makePlayer('Cid');
+    await late.net.joinRoom(code);
+    await waitFor(() => late.net.getLobbyInfo() && late.net.getLobbyInfo().diff === 'dificil',
+      5000, 'quem entra depois também vê');
+    assert.equal(guest.net.setLobbyInfo({ diff: 'facil' }), false, 'convidado não muda a info da sala');
+  });
+
+  it('CUSTOM de espectador não chega a ninguém; de jogador chega com nome', async () => {
+    const host = makePlayer('Ana');
+    const guest = makePlayer('Bia');
+    await roomWithGuest(host, guest);
+    await startBattle(host, guest);
+    const late = makePlayer('Cid');
+    await late.net.joinRoom(host.net.getCode());
+    assert.equal(late.net.isSpectator(), true);
+    late.net.sendCustom('sticker', { idx: 4 });
+    guest.net.sendCustom('sticker', { idx: 0 });
+    await waitFor(() => host.events.event.some((e) => e.type === 'sticker' && e.fromName === 'Bia'),
+      5000, 'sticker da jogadora chega com o nome dela');
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(host.events.event.filter((e) => e.type === 'sticker').length, 1,
+      'sticker do espectador não atravessa');
+    assert.ok(!host.events.event.some((e) => e.fromName === '?'), 'nada chega como ?');
+  });
+});
+
+describe('saída explícita e limpeza da revanche', () => {
+  it('quem sai de propósito no meio da partida sai do lobby; quem cai mantém o lugar', async () => {
+    const host = makePlayer('Ana');
+    const guest = makePlayer('Bia');
+    const third = makePlayer('Caio');
+    const code = await host.net.createRoom();
+    await guest.net.joinRoom(code);
+    await third.net.joinRoom(code);
+    await waitFor(() => host.net.getMembers().length === 3, 5000, '3 na sala');
+    await waitFor(() => guest.net.getLobby() && third.net.getLobby(), 5000, 'lobby chegou aos convidados');
+    guest.net.toggleReady(); third.net.toggleReady();
+    await waitFor(() => host.net.canStart(), 5000, 'todos prontos');
+    host.net.startMatch({ word: 'GATO', tema: 'Animal', progress: {} });
+    await waitFor(() => guest.net.getGameId() && third.net.getGameId(), 5000, 'partida nos três');
+    const guestId = guest.net.getMyId(), thirdId = third.net.getMyId();
+    third.net.crash(); // caiu: mantém o lugar para voltar
+    await waitFor(() => { const m = host.net.getMember(thirdId); return m && m.connected === false; },
+      5000, 'caído marcado offline, ainda membro');
+    guest.net.leaveRoom(); // saiu de propósito: some do lobby
+    await waitFor(() => !host.net.getMember(guestId), 5000, 'quem saiu some do lobby');
+    assert.ok(host.net.getMember(thirdId), 'quem caiu continua membro');
+    // Fim da partida: quem caiu e não voltou sai do lobby da revanche.
+    host.net.finishMatch();
+    host.net.endMatch();
+    assert.ok(!host.net.getMember(thirdId), 'offline limpo do lobby da revanche');
+    assert.equal(host.net.canStart(), false, 'sozinho não começa');
   });
 });
